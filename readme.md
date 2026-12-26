@@ -8,6 +8,10 @@ A picture frame full of sand, water, gold, bees and more. Turn it and watch ever
 
 Needs Python 3.9+ and a GPU with OpenGL 4.3 (nearly any from the last ten years; not macOS).
 
+On Windows, double-click `play.bat`. The first run also installs what it needs.
+
+Or, on any system:
+
 ```
 pip install -r requirements.txt
 python main.py --sample
