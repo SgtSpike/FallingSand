@@ -1,384 +1,264 @@
-import pygame
-import random
+"""Falling sand in a picture frame you can turn.  Run: python main.py"""
+
+import argparse
+import ctypes
 import math
+import sys
+import time
 
-pygame.init()
+import moderngl
+import pygame
 
-WIDTH, HEIGHT = 1000, 1000
-CELL_SIZE = 4
-FRAME_MARGIN = 200  # Frame is 200px smaller than window
-FRAME_PADDING = 20  # Wooden border thickness
-GRID_WIDTH = (WIDTH - FRAME_MARGIN - FRAME_PADDING * 2) // CELL_SIZE
-GRID_HEIGHT = (HEIGHT - FRAME_MARGIN - FRAME_PADDING * 2) // CELL_SIZE
+import sim as S
+from render import Renderer
 
-screen = pygame.display.set_mode((WIDTH, HEIGHT))
-pygame.display.set_caption("Falling Sand - Arrow Keys to Rotate Frame")
-clock = pygame.time.Clock()
+MATERIALS = [(S.SAND, "Sand", (222, 178, 110)), (S.WATER, "Water", (62, 150, 215)),
+             (S.STONE, "Stone", (128, 130, 136)), (S.GOLD, "Gold", (255, 196, 60)),
+             (S.ANTIGRAV, "Antigrav", (190, 176, 255)), (S.BEES, "Bees", (255, 158, 22)),
+             (S.STYROFOAM, "Styrofoam", (238, 242, 248))]
+HELP = [("Left / Right", "turn the frame"), ("R", "level it"), ("T", "turn by itself"),
+        ("Mouse", "pour / erase"), ("Wheel", "brush size"), ("F", "add a sample mix"),
+        ("Space", "pause"), ("C", "clear"), ("H", "hide this panel"), ("F11", "full screen")]
 
-# Particle types
-EMPTY = 0
-SAND = 1
-WATER = 2
-STONE = 3
-GOLD = 4
-ANTIGRAV = 5
-BEES = 6
-STYROFOAM = 7
-
-BACKGROUND_COLOR = (20, 20, 30)
-
-# Colors for each particle type
-COLORS = {
-    SAND: (194, 178, 128),
-    WATER: (50, 100, 200),
-    STONE: (80, 80, 80),
-    GOLD: (255, 200, 50),
-    ANTIGRAV: (240, 240, 255),
-    BEES: (255, 165, 0),
-    STYROFOAM: (200, 200, 210),
-}
+TURN_SPEED = 1.2       # radians per second while a key is held
+AUTO_SPEED = 0.35
+MAX_STEPS = 56         # per drawn frame; on a slow GPU time slows down instead of stuttering
 
 
-class FallingSand:
-    def __init__(self):
-        self.grid = [[EMPTY] * GRID_HEIGHT for _ in range(GRID_WIDTH)]
-        self.frame_angle = 0.0
-        self.target_angle = 0.0
-        self.current_type = SAND
-        self.brush_size = 3
-        self.grid_surface = pygame.Surface((GRID_WIDTH * CELL_SIZE, GRID_HEIGHT * CELL_SIZE))
-        self.frame_count = 0  # Used to alternate scan direction
+def refresh_rate():
+    """The monitor's refresh rate, or 60 where it cannot be found out."""
+    if sys.platform == "win32":
+        dc = ctypes.windll.user32.GetDC(None)
+        hz = ctypes.windll.gdi32.GetDeviceCaps(dc, 116)      # VREFRESH
+        ctypes.windll.user32.ReleaseDC(None, dc)
+        if hz > 1:
+            return hz
+    return 60
 
-    def in_bounds(self, x, y):
-        return 0 <= x < GRID_WIDTH and 0 <= y < GRID_HEIGHT
 
-    def is_empty(self, x, y):
-        return self.in_bounds(x, y) and self.grid[x][y] == EMPTY
+class Panel:
+    """The palette on the left, drawn with pygame and only redrawn when it changes."""
 
-    def get_gravity(self):
-        return math.sin(self.frame_angle) * 0.5, math.cos(self.frame_angle) * 0.5
+    def __init__(self, height):
+        k = max(0.8, min(1.6, height / 1000))
+        self.k = k
+        self.width = round(212 * k)
+        self.size = (self.width, height)
+        self.font = pygame.font.SysFont("segoeui,arial", round(17 * k))
+        self.small = pygame.font.SysFont("segoeui,arial", round(13 * k))
+        self.rows = [pygame.Rect(round(14 * k), round((20 + 44 * i) * k), round(184 * k), round(38 * k))
+                     for i in range(len(MATERIALS))]
+        self.state = None
 
-    def is_floating_styrofoam(self, x, y, mx, my):
-        """Check if styrofoam at (x,y) is floating on water (directly or via other styrofoam)."""
-        # Look in the gravity direction (downward) for water support
-        cx, cy = x + mx, y + my
-        for _ in range(20):
-            if not self.in_bounds(cx, cy):
-                return False
-            cell = self.grid[cx][cy]
-            if cell == WATER:
-                return True
-            if cell == STYROFOAM:
-                cx += mx
-                cy += my
-                continue
+    def hit(self, pos):
+        for (kind, _, _), r in zip(MATERIALS, self.rows):
+            if r.collidepoint(pos):
+                return kind
+
+    def update(self, renderer, selected, hover, brush, fps, count, note):
+        state = (selected, hover, brush, fps, count, note)
+        if state == self.state:
+            return
+        self.state = state
+        k = self.k
+        s = pygame.Surface(self.size, pygame.SRCALPHA)
+        for i, ((kind, name, col), r) in enumerate(zip(MATERIALS, self.rows)):
+            on = kind == selected
+            pygame.draw.rect(s, (255, 255, 255, 38 if on else 22 if kind == hover else 9), r, border_radius=round(9 * k))
+            if on:
+                pygame.draw.rect(s, (*col, 230), r, max(1, round(1.6 * k)), border_radius=round(9 * k))
+            pygame.draw.circle(s, (*col, 255), (r.x + round(20 * k), r.centery), round(8 * k))
+            self._text(s, self.font, name, (238, 238, 242) if on else (186, 188, 196), (r.x + round(38 * k), r.centery), "midleft")
+            self._text(s, self.small, str(i + 1), (128, 130, 140), (r.right - round(12 * k), r.centery), "midright")
+        y = self.rows[-1].bottom + round(18 * k)
+        x = self.rows[0].x + round(4 * k)
+        for line in (f"Brush {brush}", f"{count:,} grains", f"{fps} FPS{note}"):
+            self._text(s, self.small, line, (170, 172, 182), (x, y), "topleft")
+            y += round(19 * k)
+        y = self.size[1] - round((len(HELP) * 19 + 16) * k)
+        for key, what in HELP:
+            self._text(s, self.small, key, (178, 180, 190), (x, y), "topleft")
+            self._text(s, self.small, what, (122, 124, 134), (x + round(80 * k), y), "topleft")
+            y += round(19 * k)
+        renderer.set_ui(self.size, pygame.image.tobytes(s, "RGBA"))
+
+    @staticmethod
+    def _text(surface, font, text, color, pos, anchor):
+        img = font.render(text, True, color)
+        surface.blit(img, img.get_rect(**{anchor: pos}))
+
+
+class App:
+    def __init__(self, across):
+        if sys.platform == "win32":
+            # Draw at the screen's real resolution, and prefer the fast GPU on laptops with two.
+            for call in (lambda: ctypes.windll.shcore.SetProcessDpiAwareness(2),
+                         lambda: ctypes.WinDLL("nvapi64.dll")):
+                try:
+                    call()
+                except OSError:
+                    pass
+        pygame.init()
+        for attr, v in ((pygame.GL_CONTEXT_MAJOR_VERSION, 4), (pygame.GL_CONTEXT_MINOR_VERSION, 3),
+                        (pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE)):
+            pygame.display.gl_set_attribute(attr, v)
+        dw, dh = pygame.display.get_desktop_sizes()[0]
+        h = min(1300, dh - 130)
+        self.windowed = (min(dw - 40, round(h * 1.2)), h)
+        pygame.display.set_caption("Falling Sand")
+        self.fullscreen = False
+        self.set_mode()
+        self.ctx = moderngl.create_context(require=430)
+        self.sim = S.Sim(self.ctx, across)
+        self.panel = Panel(self.windowed[1])
+        self.renderer = Renderer(self.sim, pygame.display.get_window_size())
+        self.show_panel = True
+        self.fit()
+
+        self.kind = S.SAND
+        self.brush = 5
+        self.target = 0.0
+        self.auto = self.paused = False
+        self.last_mouse = None
+        self.debt = 0.0
+        self.fps = 0
+        self.refresh = refresh_rate()
+
+    def set_mode(self):
+        flags = pygame.OPENGL | pygame.DOUBLEBUF
+        if self.fullscreen:
+            pygame.display.set_mode((0, 0), flags | pygame.FULLSCREEN, vsync=1)
+        else:
+            pygame.display.set_mode(self.windowed, flags | pygame.RESIZABLE, vsync=1)
+
+    def fit(self):
+        size = pygame.display.get_window_size()
+        self.ctx.screen.viewport = (0, 0, *size)
+        if self.panel.size[1] != size[1]:
+            self.panel = Panel(size[1])
+        self.renderer.resize(size, self.panel.width if self.show_panel else 0)
+        self.last_mouse = None
+
+    def sample(self):
+        """A bit of everything, arranged to do something interesting when turned."""
+        s, q = self.sim, S.BOX / 760
+        for a, b in (((-330, 40), (-90, 120)), ((330, -20), (90, 60)), ((-120, -190), (60, -210))):
+            s.paint((a[0] * q, a[1] * q), (b[0] * q, b[1] * q), 9, S.STONE)
+        s.fill(S.SAND, -330, -260, -170, 0)
+        s.fill(S.GOLD, 180, -210, 300, -90)
+        s.fill(S.WATER, -370, 235, 370, 370)
+        s.fill(S.STYROFOAM, -100, -300, 40, -235)
+        s.fill(S.ANTIGRAV, 60, 130, 200, 200)
+        for i in range(12):
+            s.paint((-60 + 14 * i, -20), (-60 + 14 * i, -20), 6, S.BEES)
+
+    def key(self, key):
+        if key == pygame.K_ESCAPE:
             return False
-        return False
+        if pygame.K_1 <= key <= pygame.K_7:
+            self.kind = MATERIALS[key - pygame.K_1][0]
+        elif key == pygame.K_c:
+            self.sim.clear()
+        elif key == pygame.K_SPACE:
+            self.paused = not self.paused
+        elif key == pygame.K_t:
+            self.auto = not self.auto
+        elif key == pygame.K_r:
+            self.auto = False
+            self.target = round(self.sim.angle / math.tau) * math.tau
+        elif key == pygame.K_f:
+            self.sample()
+        elif key == pygame.K_h:
+            self.show_panel = not self.show_panel
+            self.fit()
+        elif key == pygame.K_F11:
+            self.fullscreen = not self.fullscreen
+            self.set_mode()
+            self.fit()
+        return True
 
-    def screen_to_grid(self, sx, sy):
-        cx, cy = WIDTH // 2, HEIGHT // 2
-        dx, dy = sx - cx, sy - cy
-        cos_a, sin_a = math.cos(-self.frame_angle), math.sin(-self.frame_angle)
-        rx = dx * cos_a - dy * sin_a
-        ry = dx * sin_a + dy * cos_a
-        return int((rx + GRID_WIDTH * CELL_SIZE // 2) // CELL_SIZE), \
-               int((ry + GRID_HEIGHT * CELL_SIZE // 2) // CELL_SIZE)
+    def pour(self, pos, buttons):
+        here = self.renderer.to_frame(*pos)
+        last = self.last_mouse or here
+        self.last_mouse = here if buttons[0] or buttons[2] else None
+        radius = self.brush * 4.0
+        if buttons[0]:
+            self.sim.paint(last, here, radius, self.kind)
+        elif buttons[2]:
+            self.sim.erase(last, here, radius)
 
-    def spawn(self, sx, sy, ptype):
-        gx, gy = self.screen_to_grid(sx, sy)
-        for dx in range(-self.brush_size, self.brush_size + 1):
-            for dy in range(-self.brush_size, self.brush_size + 1):
-                if dx*dx + dy*dy <= self.brush_size * self.brush_size:
-                    x, y = gx + dx, gy + dy
-                    if self.is_empty(x, y) and random.random() < 0.7:
-                        self.grid[x][y] = ptype
+    def step(self, dt):
+        if self.auto:
+            self.target += AUTO_SPEED * dt
+        if self.paused:
+            return
+        self.debt = min(self.debt + dt / S.SUBSTEP, MAX_STEPS)
+        steps = int(self.debt)
+        self.debt -= steps
+        while steps > 0:      # ease towards the target angle in short stretches
+            n = min(steps, 8)
+            rate = (self.target - self.sim.angle) * 5.0
+            self.sim.advance(n, max(-TURN_SPEED * 1.5, min(TURN_SPEED * 1.5, rate)))
+            steps -= n
 
-    def erase(self, sx, sy):
-        gx, gy = self.screen_to_grid(sx, sy)
-        for dx in range(-self.brush_size, self.brush_size + 1):
-            for dy in range(-self.brush_size, self.brush_size + 1):
-                if dx*dx + dy*dy <= self.brush_size * self.brush_size:
-                    x, y = gx + dx, gy + dy
-                    if self.in_bounds(x, y):
-                        self.grid[x][y] = EMPTY
+    def run(self, seconds=None):
+        clock = pygame.time.Clock()
+        start = last = time.perf_counter()
+        next_stats, pressed_panel = 0.0, False
+        while seconds is None or last - start < seconds:
+            for e in pygame.event.get():
+                if e.type == pygame.QUIT or e.type == pygame.KEYDOWN and not self.key(e.key):
+                    return
+                if e.type == pygame.MOUSEWHEEL:
+                    self.brush = max(1, min(20, self.brush + e.y))
+                elif e.type == pygame.VIDEORESIZE and not self.fullscreen:
+                    self.windowed = (max(e.w, 400), max(e.h, 300))
+                    self.fit()
+                elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and self.show_panel:
+                    kind = self.panel.hit(e.pos)
+                    if kind:
+                        self.kind, pressed_panel = kind, True
+                elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
+                    pressed_panel = False
 
-    def update(self):
-        self.frame_angle += (self.target_angle - self.frame_angle) * 0.08
-        self.frame_count += 1
+            now = time.perf_counter()
+            dt, last = min(now - last, 0.1), now
+            keys = pygame.key.get_pressed()
+            turn = (keys[pygame.K_LEFT] or keys[pygame.K_a]) - (keys[pygame.K_RIGHT] or keys[pygame.K_d])
+            self.target += turn * TURN_SPEED * dt
 
-        # Update bees - random movement biased toward center
-        cx, cy = GRID_WIDTH // 2, GRID_HEIGHT // 2
-        for y in range(GRID_HEIGHT):
-            for x in range(GRID_WIDTH):
-                if self.grid[x][y] != BEES:
-                    continue
-                # Random direction with slight center bias
-                dx = random.choice([-1, 0, 1])
-                dy = random.choice([-1, 0, 1])
-                # Bias toward center
-                #if random.random() < 0.05:
-                #    dx = 1 if x < cx else -1
-                #if random.random() < 0.05:
-                #    dy = 1 if y < cy else -1
-                nx, ny = x + dx, y + dy
-                if self.is_empty(nx, ny):
-                    self.grid[nx][ny] = BEES
-                    self.grid[x][y] = EMPTY
+            pos = pygame.mouse.get_pos()
+            hover = self.panel.hit(pos) if self.show_panel else None
+            self.pour(pos, (False,) * 3 if pressed_panel else pygame.mouse.get_pressed())
+            self.step(dt)
 
-        gx, gy = self.get_gravity()
-
-        # Determine move direction once for all particles
-        mx = 1 if gx > 0.05 else (-1 if gx < -0.05 else 0)
-        my = 1 if gy > 0.05 else (-1 if gy < -0.05 else 0)
-
-        if mx == 0 and my == 0:
-            return  # No gravity, nothing moves
-
-        # Process in correct order based on gravity direction
-        # When gravity points +y (down), process from high y to low y
-        # This way, lower particles move first, making room for upper particles
-        if my > 0:
-            y_range = range(GRID_HEIGHT - 1, -1, -1)
-        elif my < 0:
-            y_range = range(GRID_HEIGHT)
-        else:
-            # No vertical gravity - alternate direction each frame
-            if self.frame_count % 2 == 0:
-                y_range = range(GRID_HEIGHT)
-            else:
-                y_range = range(GRID_HEIGHT - 1, -1, -1)
-
-        if mx > 0:
-            x_range = range(GRID_WIDTH - 1, -1, -1)
-        elif mx < 0:
-            x_range = range(GRID_WIDTH)
-        else:
-            # No horizontal gravity - alternate direction each frame
-            if self.frame_count % 2 == 0:
-                x_range = range(GRID_WIDTH)
-            else:
-                x_range = range(GRID_WIDTH - 1, -1, -1)
-
-        for y in y_range:
-            for x in x_range:
-                p = self.grid[x][y]
-                if p == EMPTY or p == STONE or p == BEES:
-                    continue
-
-                # Styrofoam moves at half speed - skip every other frame
-                if p == STYROFOAM and self.frame_count % 2 == 0:
-                    continue
-
-                # Determine movement parameters based on particle type
-                if p == ANTIGRAV:
-                    # Antigrav moves opposite to gravity, very fast
-                    pmx, pmy = -mx, -my
-                    steps = 2
-                else:
-                    pmx, pmy = mx, my
-                    steps = 2 if p == GOLD else 1
-
-                for _ in range(steps):
-                    moved = False
-
-                    # Build list of movement attempts in priority order
-                    attempts = []
-
-                    # Primary: move in particle's gravity direction
-                    if pmx != 0 and pmy != 0:
-                        attempts.append((x + pmx, y + pmy))  # Diagonal
-                        # When diagonal blocked, try each axis separately
-                        if abs(gy) >= abs(gx):
-                            attempts.append((x, y + pmy))  # Vertical first
-                            attempts.append((x + pmx, y))  # Then horizontal
-                        else:
-                            attempts.append((x + pmx, y))  # Horizontal first
-                            attempts.append((x, y + pmy))  # Then vertical
-                    elif pmy != 0:
-                        attempts.append((x, y + pmy))
-                    elif pmx != 0:
-                        attempts.append((x + pmx, y))
-
-                    # Also try sliding sideways (perpendicular to movement)
-                    d = random.choice([-1, 1])
-                    if pmy != 0:
-                        attempts.append((x + d, y + pmy))
-                        attempts.append((x - d, y + pmy))
-                    if pmx != 0:
-                        attempts.append((x + pmx, y + d))
-                        attempts.append((x + pmx, y - d))
-
-                    # Try each movement option
-                    for nx, ny in attempts:
-                        if not self.in_bounds(nx, ny):
-                            continue
-                        target = self.grid[nx][ny]
-                        if target == EMPTY:
-                            self.grid[nx][ny] = p
-                            self.grid[x][y] = EMPTY
-                            x, y = nx, ny
-                            moved = True
-                            break
-                        elif p == ANTIGRAV:
-                            # Antigrav only moves through empty space
-                            continue
-                        elif target == WATER and p in (SAND, GOLD):
-                            chance = 0.3 if p == SAND else 0.5
-                            if random.random() < chance:
-                                self.grid[nx][ny] = p
-                                self.grid[x][y] = WATER
-                                x, y = nx, ny
-                                moved = True
-                                break
-                        elif target == STYROFOAM and p == WATER:
-                            # Water is denser than styrofoam - swap them
-                            if random.random() < 0.3:
-                                self.grid[nx][ny] = WATER
-                                self.grid[x][y] = STYROFOAM
-                                x, y = nx, ny
-                                moved = True
-                                break
-                        elif target == STYROFOAM and p in (SAND, GOLD) and self.is_floating_styrofoam(nx, ny, pmx, pmy):
-                            # Sand/gold sink through floating styrofoam
-                            chance = 0.3 if p == SAND else 0.5
-                            if random.random() < chance:
-                                self.grid[nx][ny] = p
-                                self.grid[x][y] = STYROFOAM
-                                x, y = nx, ny
-                                moved = True
-                                break
-                        elif target == ANTIGRAV:
-                            # Sand, gold, water cannot move through antigrav
-                            continue
-
-                    # Water spreads perpendicular to gravity
-                    if not moved and p == WATER:
-                        spread = random.choice([-1, 1])
-                        for dist in range(1, 4):
-                            # Spread perpendicular to gravity direction
-                            if abs(gy) > abs(gx) * 2:
-                                # Mostly vertical gravity - spread horizontally
-                                wx, wy = x + spread * dist, y
-                            elif abs(gx) > abs(gy) * 2:
-                                # Mostly horizontal gravity - spread vertically
-                                wx, wy = x, y + spread * dist
-                            else:
-                                # Diagonal gravity - spread in both perpendicular directions
-                                if random.random() < 0.5:
-                                    wx, wy = x + spread * dist, y - spread * dist
-                                else:
-                                    wx, wy = x - spread * dist, y + spread * dist
-                            if self.is_empty(wx, wy):
-                                self.grid[wx][wy] = WATER
-                                self.grid[x][y] = EMPTY
-                                moved = True
-                                break
-
-                    # Styrofoam spreads when floating on water
-                    if not moved and p == STYROFOAM and self.is_floating_styrofoam(x, y, pmx, pmy):
-                        spread = random.choice([-1, 1])
-                        for dist in range(1, 3):
-                            if abs(gy) > abs(gx) * 2:
-                                wx, wy = x + spread * dist, y
-                            elif abs(gx) > abs(gy) * 2:
-                                wx, wy = x, y + spread * dist
-                            else:
-                                if random.random() < 0.5:
-                                    wx, wy = x + spread * dist, y - spread * dist
-                                else:
-                                    wx, wy = x - spread * dist, y + spread * dist
-                            if self.is_empty(wx, wy):
-                                self.grid[wx][wy] = STYROFOAM
-                                self.grid[x][y] = EMPTY
-                                moved = True
-                                break
-                            elif self.in_bounds(wx, wy) and self.grid[wx][wy] != EMPTY:
-                                break
-
-                    if not moved:
-                        break
-
-    def draw(self, surface):
-        surface.fill(BACKGROUND_COLOR)
-        self.grid_surface.fill(BACKGROUND_COLOR)
-
-        # Draw particles
-        for x in range(GRID_WIDTH):
-            for y in range(GRID_HEIGHT):
-                p = self.grid[x][y]
-                if p != EMPTY:
-                    pygame.draw.rect(self.grid_surface, COLORS[p],
-                                   (x * CELL_SIZE, y * CELL_SIZE, CELL_SIZE, CELL_SIZE))
-
-        # Create and rotate frame
-        fw = GRID_WIDTH * CELL_SIZE + FRAME_PADDING * 2
-        fh = GRID_HEIGHT * CELL_SIZE + FRAME_PADDING * 2
-        frame = pygame.Surface((fw, fh), pygame.SRCALPHA)
-        pygame.draw.rect(frame, (139, 90, 43), (0, 0, fw, fh))
-        pygame.draw.rect(frame, (90, 60, 30), (0, 0, fw, fh), 4)
-        pygame.draw.rect(frame, BACKGROUND_COLOR, (FRAME_PADDING, FRAME_PADDING, GRID_WIDTH * CELL_SIZE, GRID_HEIGHT * CELL_SIZE))
-        frame.blit(self.grid_surface, (FRAME_PADDING, FRAME_PADDING))
-
-        rotated = pygame.transform.rotate(frame, -math.degrees(self.frame_angle))
-        rect = rotated.get_rect(center=(WIDTH // 2, HEIGHT // 2))
-        surface.blit(rotated, rect)
-
-        # UI
-        font = pygame.font.Font(None, 24)
-        names = {SAND: "Sand", WATER: "Water", STONE: "Stone", GOLD: "Gold", ANTIGRAV: "Antigrav", BEES: "Bees", STYROFOAM: "Styrofoam"}
-        surface.blit(font.render(f"[1-7] Type: {names[self.current_type]}  |  Brush: {self.brush_size}", True, (200, 200, 200)), (10, 10))
-        surface.blit(font.render(f"FPS: {clock.get_fps():.0f}", True, (200, 200, 200)), (10, 35))
-        surface.blit(font.render("Arrows: Rotate | LMB/RMB: Draw/Erase | C: Clear", True, (150, 150, 150)), (10, 60))
+            if now >= next_stats:
+                next_stats = now + 0.25
+                self.fps = round(clock.get_fps())
+                self.sim.sync_count()
+            note = "  (paused)" if self.paused else ""
+            if self.show_panel:
+                self.panel.update(self.renderer, self.kind, hover, self.brush, self.fps, self.sim.count, note)
+            color = next(c for k, _, c in MATERIALS if k == self.kind)
+            ring = 0 if hover or not pygame.mouse.get_focused() else self.brush * 4.0 * self.renderer.scale
+            self.renderer.draw(now - start, (*pos, ring), [c / 255 for c in color], self.show_panel)
+            pygame.display.flip()
+            clock.tick(self.refresh)      # vsync alone is not honoured on every system
 
 
 def main():
-    sim = FallingSand()
-    running = True
-
-    while running:
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                running = False
-            elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_1:
-                    sim.current_type = SAND
-                elif event.key == pygame.K_2:
-                    sim.current_type = WATER
-                elif event.key == pygame.K_3:
-                    sim.current_type = STONE
-                elif event.key == pygame.K_4:
-                    sim.current_type = GOLD
-                elif event.key == pygame.K_5:
-                    sim.current_type = ANTIGRAV
-                elif event.key == pygame.K_6:
-                    sim.current_type = BEES
-                elif event.key == pygame.K_7:
-                    sim.current_type = STYROFOAM
-                elif event.key == pygame.K_c:
-                    sim.grid = [[EMPTY] * GRID_HEIGHT for _ in range(GRID_WIDTH)]
-                elif event.key == pygame.K_ESCAPE:
-                    running = False
-            elif event.type == pygame.MOUSEWHEEL:
-                sim.brush_size = max(1, min(10, sim.brush_size + event.y))
-
-        keys = pygame.key.get_pressed()
-        if keys[pygame.K_LEFT] or keys[pygame.K_a]:
-            sim.target_angle += 0.03
-        if keys[pygame.K_RIGHT] or keys[pygame.K_d]:
-            sim.target_angle -= 0.03
-
-        mouse = pygame.mouse.get_pressed()
-        pos = pygame.mouse.get_pos()
-        if mouse[0]:
-            sim.spawn(pos[0], pos[1], sim.current_type)
-        elif mouse[2]:
-            sim.erase(pos[0], pos[1])
-
-        sim.update()
-        sim.draw(screen)
-        pygame.display.flip()
-        clock.tick(60)
-
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--grains", type=int, default=230, metavar="N",
+                    help="grains across the frame, 60 to 300 (default 230); fewer is faster")
+    ap.add_argument("--sample", action="store_true", help="start with a sample mix")
+    args = ap.parse_args()
+    try:
+        app = App(max(60, min(300, args.grains)))
+    except (ValueError, moderngl.Error) as e:
+        sys.exit(f"This needs a GPU and driver with OpenGL 4.3 or newer.\n{e}")
+    if args.sample:
+        app.sample()
+    app.run()
     pygame.quit()
 
 
